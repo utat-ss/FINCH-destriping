@@ -1,36 +1,57 @@
+"""Sample paired clean and striped patches from split-local raw MATLAB cubes."""
+
 # stdlib
 import os
-import random
+import zlib
+from collections import OrderedDict
 
 # external
 import numpy as np
 import scipy.io
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
 from ..augmentation_pipeline.apply_stripes import add_stripes
+from .normalization import SceneRange
 
 
-def cutmix_augmentation(cube1, cube2, size=16):
-    D, H, W = cube1.shape[-3:]
-    zd, yd, xd = (
-        random.randint(0, D - size),
-        random.randint(0, H - size),
-        random.randint(0, W - size),
-    )
-    cube1[:, zd : zd + size, yd : yd + size, xd : xd + size] = cube2[
-        :, zd : zd + size, yd : yd + size, xd : xd + size
-    ]
-    return cube1
+def _identities(paths):
+    for path in paths:
+        info = os.stat(path)
+        yield info.st_dev, info.st_ino
 
 
-def mixup_augmentation(cube1, cube2, alpha=0.5):
-    lam = np.random.beta(alpha, alpha)
-    mixed_cube = lam * cube1 + (1 - lam) * cube2
-    return mixed_cube
+def check_split_files(training, evaluation):
+    """Reject shared scene files, including symlinks and hard links."""
+    if not set(_identities(training)).isdisjoint(_identities(evaluation)):
+        raise ValueError("Training and evaluation files must be disjoint")
+
+
+def cutmix_augmentation(cube1, cube2, size=16, *, rng=None):
+    """Copy a subvolume without writing into a view of the source cube."""
+    rng = np.random.default_rng() if rng is None else rng
+    starts = rng.integers(0, np.array(cube1.shape[-3:]) - size + 1)
+    region = (slice(None),) + tuple(slice(i, i + size) for i in starts)
+    result = cube1.clone()
+    result[region] = cube2[region]
+    return result
+
+
+def mixup_augmentation(cube1, cube2, alpha=0.5, *, rng=None):
+    """Blend two patches without modifying either source."""
+    rng = np.random.default_rng() if rng is None else rng
+    weight = rng.beta(alpha, alpha)
+    return weight * cube1 + (1 - weight) * cube2
+
+
+def _crop(cube, rng):
+    starts = rng.integers(0, np.array(cube.shape) - 31)
+    return cube[tuple(slice(i, i + 32) for i in starts)].unsqueeze(0)
 
 
 class HyperSpectralDataCube(Dataset):
+    """Use one split per directory and raw DHW cubes, with no shared cache."""
+
     def __init__(
         self,
         directory,
@@ -40,75 +61,112 @@ class HyperSpectralDataCube(Dataset):
         percent_of_scene=(0.01, 0.1),
         val_len=None,
         train_len=None,
+        *,
+        seed=0,
+        stripe_config=None,
+        cache_size=1,
+        bounds=None,
+        mix=False,
     ):
         self.directory = directory
         self.train = train
         self.percentage_of_empty_cubes = percentage_of_empty_cubes
         self.percent_of_scene = percent_of_scene
-        self.files = [
+        self.files = sorted(
             os.path.join(directory, f)
             for f in os.listdir(directory)
             if f.endswith(".mat")
-        ]
+        )
+        if not self.files:
+            raise ValueError(f"No MATLAB scenes directly in {directory}")
         self.dataset_size = train_len if train else val_len
         self.label = label
+        self.seed = seed
+        self.epoch = 0
+        self.stripe_config = dict(stripe_config or {})
+        if self.stripe_config.get("gaussian_noise") or self.stripe_config.get(
+            "snp_noise"
+        ):
+            raise ValueError("Only stripe corruption is supported in this dataset")
+        if cache_size < 0:
+            raise ValueError("cache_size must be nonnegative")
+        self.cache_size = cache_size
+        self._cache = OrderedDict()
+        self._limits = {}
+        self.bounds = None if bounds is None else SceneRange(*bounds)
+        self.mix = mix
 
     def __len__(self):
         return self.dataset_size if self.dataset_size is not None else len(self.files)
 
+    def set_epoch(self, epoch):
+        """Call before creating the training iterator.
+
+        Evaluation stays fixed.
+
+        """
+        if self.train:
+            self.epoch = epoch
+
     def load_cube(self, file_path):
-        data = scipy.io.loadmat(file_path)[self.label]
-        cube = np.float32(data)
-        return torch.from_numpy(cube).float()
+        """Read a raw cube.
+
+        Cached tensors must be treated as read-only.
+
+        """
+        if file_path in self._cache:
+            self._cache.move_to_end(file_path)
+            return self._cache[file_path]
+        data = scipy.io.loadmat(file_path, variable_names=[self.label])[self.label]
+        if data.ndim != 3 or min(data.shape) < 32 or data.dtype.kind not in "iuf":
+            raise ValueError(
+                f"Expected a real DHW cube of at least 32 per axis: {data.shape}"
+            )
+        cube = torch.from_numpy(data.astype(np.float32, copy=False))
+        if file_path not in self._limits:
+            if self.bounds is None:
+                self._limits[file_path] = SceneRange.fit(cube)
+            else:
+                if not torch.isfinite(cube).all():
+                    raise ValueError("Nonfinite scene")
+                self._limits[file_path] = self.bounds
+        if self.cache_size:
+            self._cache[file_path] = cube
+            if len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return cube
 
     def __getitem__(self, index):
-        file_path = self.files[index % len(self.files)]
-        cube = self.load_cube(file_path)
-        D, H, W = cube.shape
-
-        if D < 32 or H < 32 or W < 32:
-            raise ValueError(
-                f"Cube dimensions {D}x{H}x{W} are too small for sampling 32x32x32 patches."
-            )
-
-        xd, yd, zd = (
-            random.randint(0, D - 32),
-            random.randint(0, H - 32),
-            random.randint(0, W - 32),
+        path = self.files[index % len(self.files)]
+        cube = self.load_cube(path)
+        limits = self._limits[path]
+        # Stable across worker schedules. Extra mix draws cannot change stripes.
+        scene = zlib.crc32(os.path.basename(path).encode("utf-8"))
+        streams = np.random.SeedSequence(
+            [self.seed, scene, int(self.train), self.epoch, index]
         )
-        sampled_cube = cube[xd : xd + 32, yd : yd + 32, zd : zd + 32].unsqueeze(
-            0
-        )  # Add channel dimension
+        crop, mix, empty, scale, stripe = map(np.random.default_rng, streams.spawn(5))
+        patch = _crop(cube, crop)
+        stripe_seed = int(stripe.integers(0, 2**63 - 1))
+        synthetic = self.train and empty.random() < self.percentage_of_empty_cubes
+        if synthetic:
+            # The legacy empty example represents zero in model space.
+            patch = torch.full_like(patch, (limits.low + limits.high) / 2)
+        elif self.train and self.mix and mix.random() < 0.5:
+            # Mixing within one source keeps a single meaningful intensity scale.
+            other = _crop(cube, mix)
+            blend = cutmix_augmentation if mix.random() < 0.5 else mixup_augmentation
+            patch = blend(patch, other, rng=mix)
 
-        if self.train and (random.random() < self.percentage_of_empty_cubes):
-            percent_of_scene = np.random.uniform(
-                self.percent_of_scene[0], self.percent_of_scene[1]
-            )
-            empty_cube = torch.zeros_like(sampled_cube)
-            return {
-                "corrupted_input": add_stripes(empty_cube),
-                "input": empty_cube,
-                "scale": percent_of_scene,
-            }
-
-        if random.random() > 0.5:
-            other_index = random.randint(0, len(self.files) - 1)
-            other_file_path = self.files[other_index]
-            other_cube = self.load_cube(other_file_path)
-            other_cube = other_cube[xd : xd + 32, yd : yd + 32, zd : zd + 32].unsqueeze(
-                0
-            )
-
-            if random.random() > 0.5:
-                sampled_cube = cutmix_augmentation(sampled_cube, other_cube)
-            else:
-                sampled_cube = mixup_augmentation(sampled_cube, other_cube)
-
-        percent_of_scene = np.random.uniform(
-            self.percent_of_scene[0], self.percent_of_scene[1]
-        )
+        noisy = add_stripes(patch, self.stripe_config, layout="1DHW", seed=stripe_seed)
+        clean, corrupted, metadata = limits.normalize_pair(patch, noisy)
+        if synthetic:
+            clean = torch.zeros_like(clean)
+            corrupted = torch.zeros_like(corrupted)
+        metadata.update(stripe_seed=stripe_seed, synthetic_empty=synthetic)
         return {
-            "corrupted_input": add_stripes(sampled_cube),
-            "input": sampled_cube,
-            "scale": percent_of_scene,
+            "corrupted_input": corrupted,
+            "input": clean,
+            "scale": scale.uniform(*self.percent_of_scene),
+            "normalization": metadata,
         }

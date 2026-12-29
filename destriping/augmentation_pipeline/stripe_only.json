@@ -1,0 +1,10 @@
+{
+  "stripe_frequency": 0.5,
+  "stripe_intensity": -1,
+  "clusters": true,
+  "max_clusters": 10,
+  "fragmented": true,
+  "by_layers": true,
+  "gaussian_noise": false,
+  "snp_noise": false
+}
