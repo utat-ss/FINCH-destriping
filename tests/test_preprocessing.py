@@ -13,6 +13,7 @@ from scipy.io import loadmat, savemat
 
 # project
 from destriping.data.preprocessing import prepare_cube, read_icvl, write_mat
+from destriping.data.scenes import Scene
 
 
 @pytest.fixture(name="cli")
@@ -70,11 +71,14 @@ def test_cached_scene_and_labels(cli, tmp_path):
     cli.SCENES = []
     src = np.ones((33, 34, 32))
     labels = np.arange(10).reshape(2, 5)
-    for key, arr in [("paviaU", src), ("paviaU_gt", labels)]:
+    for key, arr, name in [
+        ("paviaU", src, "pavia_university"),
+        ("paviaU_gt", labels, "pavia_university_gt"),
+    ]:
         path = cache / (key + ".mat")
         savemat(str(path), {key: arr})
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        cli.SCENES.append((path.name, "unused", key, arr.shape, digest))
+        cli.SCENES.append(Scene(name, path.name, "unused", key, arr.shape, digest))
     cli.prepare_satellite(tmp_path, False)
     cubes = list((tmp_path / "cubes").rglob("*.mat"))
     assert len(cubes) == 1

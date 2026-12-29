@@ -38,6 +38,7 @@ class DataModule(pl.LightningDataModule):
         cache_size=1,
         bounds=None,
         mix=False,
+        allow_ksc=False,
         **_unused,
     ):
         super().__init__()
@@ -58,6 +59,7 @@ class DataModule(pl.LightningDataModule):
             cache_size=cache_size,
             bounds=bounds,
             mix=mix,
+            allow_ksc=allow_ksc,
         )
 
     def setup(self, stage="fit"):

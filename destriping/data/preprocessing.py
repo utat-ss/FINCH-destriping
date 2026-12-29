@@ -1,13 +1,14 @@
 """Convert HWC scenes to FINCH spectral-first MATLAB arrays."""
 
 # stdlib
+import os
 import tempfile
 from pathlib import Path
 
 # external
 import h5py
 import numpy as np
-from scipy.io import savemat
+from scipy.io import loadmat, savemat
 
 
 def prepare_cube(hwc, *, normalize=False, min_size=32):
@@ -32,7 +33,7 @@ def prepare_cube(hwc, *, normalize=False, min_size=32):
     return result
 
 
-def write_mat(path, array, key="data"):
+def write_mat(path, array, key="data", *, verify=False, overwrite=True):
     """Replace a generated file only after writing a complete MATLAB v5 file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,7 +41,18 @@ def write_mat(path, array, key="data"):
         candidate = Path(stream.name)
     try:
         savemat(str(candidate), {key: array}, appendmat=False)
-        candidate.replace(path)
+        if verify:
+            saved = loadmat(candidate)[key]
+            if saved.shape != array.shape or saved.dtype != array.dtype:
+                raise ValueError("MATLAB shape or dtype changed during export")
+            for expected, actual in zip(array, saved):
+                if not np.array_equal(expected, actual):
+                    raise ValueError("MATLAB values changed during export")
+        if overwrite:
+            candidate.replace(path)
+        else:
+            # Atomically fail if another file appeared during verification.
+            os.link(candidate, path)
     finally:
         candidate.unlink(missing_ok=True)
     print(path, key, array.shape, array.dtype)

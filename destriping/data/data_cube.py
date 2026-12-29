@@ -13,6 +13,7 @@ from torch.utils.data import Dataset
 
 from ..augmentation_pipeline.apply_stripes import add_stripes
 from .normalization import SceneRange
+from .sampling import scene_info
 
 
 def _identities(paths):
@@ -22,9 +23,14 @@ def _identities(paths):
 
 
 def check_split_files(training, evaluation):
-    """Reject shared scene files, including symlinks and hard links."""
+    """Reject shared files, aliases and registered parent/variant overlap."""
     if not set(_identities(training)).isdisjoint(_identities(evaluation)):
         raise ValueError("Training and evaluation files must be disjoint")
+    train_groups = {scene_info(path)[0] for path in training}
+    eval_groups = {scene_info(path)[0] for path in evaluation}
+    overlap = (train_groups & eval_groups) - {None}
+    if overlap:
+        raise ValueError(f"Scene families must be disjoint across splits: {overlap}")
 
 
 def cutmix_augmentation(cube1, cube2, size=16, *, rng=None):
@@ -44,8 +50,10 @@ def mixup_augmentation(cube1, cube2, alpha=0.5, *, rng=None):
     return weight * cube1 + (1 - weight) * cube2
 
 
-def _crop(cube, rng):
+def _crop(cube, rng, spectral_start=None):
     starts = rng.integers(0, np.array(cube.shape) - 31)
+    if spectral_start is not None:
+        starts[0] = spectral_start
     return cube[tuple(slice(i, i + 32) for i in starts)].unsqueeze(0)
 
 
@@ -67,18 +75,27 @@ class HyperSpectralDataCube(Dataset):
         cache_size=1,
         bounds=None,
         mix=False,
+        allow_ksc=False,
     ):
         self.directory = directory
         self.train = train
         self.percentage_of_empty_cubes = percentage_of_empty_cubes
         self.percent_of_scene = percent_of_scene
-        self.files = sorted(
-            os.path.join(directory, f)
-            for f in os.listdir(directory)
-            if f.endswith(".mat")
-        )
+        self.files = []
+        self._starts = {}
+        for filename in sorted(os.listdir(directory)):
+            if not filename.lower().endswith(".mat"):
+                continue
+            path = os.path.join(directory, filename)
+            group, starts = scene_info(path, label)
+            if self.train and group == "ksc" and not allow_ksc:
+                continue
+            self.files.append(path)
+            self._starts[path] = starts
         if not self.files:
-            raise ValueError(f"No MATLAB scenes directly in {directory}")
+            raise ValueError(
+                f"No eligible MATLAB scenes in {directory}. KSC is excluded from training by default."
+            )
         self.dataset_size = train_len if train else val_len
         self.label = label
         self.seed = seed
@@ -146,7 +163,9 @@ class HyperSpectralDataCube(Dataset):
             [self.seed, scene, int(self.train), self.epoch, index]
         )
         crop, mix, empty, scale, stripe = map(np.random.default_rng, streams.spawn(5))
-        patch = _crop(cube, crop)
+        allowed = self._starts[path]
+        spectral_start = None if allowed is None else crop.choice(allowed)
+        patch = _crop(cube, crop, spectral_start)
         stripe_seed = int(stripe.integers(0, 2**63 - 1))
         synthetic = self.train and empty.random() < self.percentage_of_empty_cubes
         if synthetic:
@@ -154,7 +173,8 @@ class HyperSpectralDataCube(Dataset):
             patch = torch.full_like(patch, (limits.low + limits.high) / 2)
         elif self.train and self.mix and mix.random() < 0.5:
             # Mixing within one source keeps a single meaningful intensity scale.
-            other = _crop(cube, mix)
+            # Keep the same original bands in both mapped crops.
+            other = _crop(cube, mix, spectral_start)
             blend = cutmix_augmentation if mix.random() < 0.5 else mixup_augmentation
             patch = blend(patch, other, rng=mix)
 

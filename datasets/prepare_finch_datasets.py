@@ -1,12 +1,12 @@
 """Prepare FINCH data.
 
-Existing generated files in the output folder are replaced.
+Satellite and ICVL commands replace generated files. Offline conversions require a new
+destination.
 
 """
 
 # stdlib
 import argparse
-import hashlib
 import os
 import shutil
 import sys
@@ -16,7 +16,6 @@ from urllib.request import urlopen
 
 # external
 import numpy as np
-from scipy.io import loadmat
 
 # Prefer this checkout when the CLI is run directly.
 if __name__ == "__main__":
@@ -24,57 +23,28 @@ if __name__ == "__main__":
 try:
     # project
     from destriping.data.preprocessing import prepare_cube, read_icvl, write_mat
+    from destriping.data.scenes import OFFLINE
+    from destriping.data.scenes import SATELLITE as SCENES
+    from destriping.data.verification import (
+        checksum,
+        convert,
+        derive_cuprite,
+        load_source,
+        verify,
+    )
 finally:
     if __name__ == "__main__":
         sys.path.pop(0)
 
 BASE = "https://huggingface.co/datasets/"
-# Filename, public mirror, MATLAB variable, expected array shape, verified SHA-256.
-SCENES = [
-    (
-        "PaviaU.mat",
-        "wefab/Hyperspectral_Image_Dataset",
-        "paviaU",
-        (610, 340, 103),
-        "28447fa87f7a5797845e9a189c0da85e23b1d06a4ba7361e5ff44efbf834d2fb",
-    ),
-    (
-        "PaviaU_gt.mat",
-        "wefab/Hyperspectral_Image_Dataset",
-        "paviaU_gt",
-        (610, 340),
-        "23f6a426928f9b32984adffe659e29f554f9fb6c93b5a107528d308d5087a829",
-    ),
-    (
-        "Salinas_corrected.mat",
-        "wefab/Hyperspectral_Image_Dataset",
-        "salinas_corrected",
-        (512, 217, 204),
-        "5ec1c0d22f56d18ecd336f8e35735863c0f160682e04e0c18ef3f89a3334d87d",
-    ),
-    (
-        "Botswana.mat",
-        "danaroth/botswana",
-        "Botswana",
-        (1476, 256, 145),
-        "f1603903c844cdc2980550b0180688e8e1a72d4292595d1120e1dec2a80a91c7",
-    ),
-]
-OUTPUT_NAMES = ("pavia_university", "pavia_university_gt", "salinas", "botswana")
-
-
-def checksum(path):
-    """Return the SHA-256 digest of a cached file."""
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def download(path, repo, digest):
     """Verify a cached source or download and verify it before publication."""
-    if not path.exists():
+    if path.exists():
+        if checksum(path) != digest:
+            raise ValueError(f"Existing {path} differs from verified source")
+    else:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
             candidate = Path(tmp.name)
         try:
@@ -86,21 +56,17 @@ def download(path, repo, digest):
             os.replace(candidate, path)
         finally:
             candidate.unlink(missing_ok=True)
-    elif checksum(path) != digest:
-        raise ValueError(f"Existing {path} differs from verified source")
 
 
 def prepare_satellite(out, normalize):
     """Convert the verified satellite scenes and preserve the Pavia labels."""
     cache = out / "mat_sources"
     cache.mkdir(parents=True, exist_ok=True)
-    for (name, repo, key, shape, digest), stem in zip(SCENES, OUTPUT_NAMES):
-        path = cache / name
-        download(path, repo, digest)
-        values = loadmat(path, variable_names=[key])
-        if key not in values or values[key].shape != shape:
-            raise ValueError(f"{path}: expected {key} with shape {shape}")
-        a = values[key]
+    for scene in SCENES:
+        path = cache / scene.filename
+        download(path, scene.mirror, scene.sha256)
+        a = load_source(path, scene)
+        stem, key = scene.name, scene.key
         if key == "paviaU_gt":
             if a.dtype.kind not in "iu" or set(np.unique(a)) != set(range(10)):
                 raise ValueError("Expected Pavia University labels 0 through 9")
@@ -124,15 +90,44 @@ def main():
         type=Path,
         help="Local folder of ICVL HDF5 .mat files (31 bands, separate from training cubes)",
     )
-    parser.add_argument(
-        "--out", type=Path, required=True, help="Dedicated output directory"
-    )
+    parser.add_argument("--out", type=Path, help="Dedicated output directory")
     parser.add_argument(
         "--normalize",
         action="store_true",
         help="Apply min-max scaling per cube across all bands (default keeps source scale)",
     )
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument(
+        "--sources", type=Path, help="Local D2.3 originals, without downloads"
+    )
+    offline.add_argument(
+        "--derive-cuprite", type=Path, help="Root with a verified Cuprite master"
+    )
+    offline.add_argument(
+        "--verify", type=Path, help="Check a D2.3 bundle or standalone variant"
+    )
+    parser.add_argument(
+        "--scenes", nargs="+", choices=sorted(OFFLINE), help="Subset for --sources"
+    )
     args = parser.parse_args()
+    if args.scenes and not args.sources:
+        parser.error("--scenes requires --sources")
+    if args.sources or args.derive_cuprite or args.verify:
+        if args.satellite or args.icvl or args.normalize:
+            parser.error("D2.3 operations are separate and preserve raw intensities")
+    if args.verify:
+        if args.out:
+            parser.error("--verify does not write output")
+        print("Verified", ", ".join(verify(args.verify)))
+        return
+    if not args.out:
+        parser.error("--out is required for conversion")
+    if args.sources:
+        convert(args.sources, args.out, args.scenes)
+        return
+    if args.derive_cuprite:
+        derive_cuprite(args.derive_cuprite, args.out)
+        return
     if not (args.satellite or args.icvl):
         parser.error("select --satellite and/or --icvl")
     if args.satellite:
