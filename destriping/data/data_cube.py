@@ -58,7 +58,7 @@ def _crop(cube, rng, spectral_start=None):
 
 
 class HyperSpectralDataCube(Dataset):
-    """Use one split per directory and raw DHW cubes, with no shared cache."""
+    """Sample raw DHW cubes from one directory or a single explicit MAT file."""
 
     def __init__(
         self,
@@ -83,7 +83,12 @@ class HyperSpectralDataCube(Dataset):
         self.percent_of_scene = percent_of_scene
         self.files = []
         self._starts = {}
-        for filename in sorted(os.listdir(directory)):
+        if os.path.isfile(directory):
+            directory, filename = os.path.split(directory)
+            filenames = [filename]
+        else:
+            filenames = sorted(os.listdir(directory))
+        for filename in filenames:
             if not filename.lower().endswith(".mat"):
                 continue
             path = os.path.join(directory, filename)
