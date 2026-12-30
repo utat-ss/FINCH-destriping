@@ -1,0 +1,10 @@
+{
+  "paths": {
+    "pavia_university": "../FINCH-data/cubes/pavia_university/pavia_university.mat",
+    "pavia_centre": "../FINCH-data/D23/cubes/pavia_centre/pavia_centre.mat",
+    "salinas": "../FINCH-data/cubes/salinas/salinas.mat",
+    "indian_pines": "../FINCH-data/D23/cubes/indian_pines/indian_pines.mat",
+    "botswana": "../FINCH-data/cubes/botswana/botswana.mat",
+    "cuprite_188": "../FINCH-data/D23-cuprite-188/cuprite_188.mat"
+  }
+}

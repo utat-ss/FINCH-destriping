@@ -54,7 +54,8 @@ def _crop(cube, rng, spectral_start=None):
     starts = rng.integers(0, np.array(cube.shape) - 31)
     if spectral_start is not None:
         starts[0] = spectral_start
-    return cube[tuple(slice(i, i + 32) for i in starts)].unsqueeze(0)
+    patch = cube[tuple(slice(i, i + 32) for i in starts)].unsqueeze(0)
+    return patch, tuple(map(int, starts))
 
 
 class HyperSpectralDataCube(Dataset):
@@ -170,7 +171,7 @@ class HyperSpectralDataCube(Dataset):
         crop, mix, empty, scale, stripe = map(np.random.default_rng, streams.spawn(5))
         allowed = self._starts[path]
         spectral_start = None if allowed is None else crop.choice(allowed)
-        patch = _crop(cube, crop, spectral_start)
+        patch, origin = _crop(cube, crop, spectral_start)
         stripe_seed = int(stripe.integers(0, 2**63 - 1))
         synthetic = self.train and empty.random() < self.percentage_of_empty_cubes
         if synthetic:
@@ -179,7 +180,7 @@ class HyperSpectralDataCube(Dataset):
         elif self.train and self.mix and mix.random() < 0.5:
             # Mixing within one source keeps a single meaningful intensity scale.
             # Keep the same original bands in both mapped crops.
-            other = _crop(cube, mix, spectral_start)
+            other, _ = _crop(cube, mix, spectral_start)
             blend = cutmix_augmentation if mix.random() < 0.5 else mixup_augmentation
             patch = blend(patch, other, rng=mix)
 
@@ -188,7 +189,9 @@ class HyperSpectralDataCube(Dataset):
         if synthetic:
             clean = torch.zeros_like(clean)
             corrupted = torch.zeros_like(corrupted)
-        metadata.update(stripe_seed=stripe_seed, synthetic_empty=synthetic)
+        metadata.update(
+            stripe_seed=stripe_seed, synthetic_empty=synthetic, origin_dhw=origin
+        )
         return {
             "corrupted_input": corrupted,
             "input": clean,
