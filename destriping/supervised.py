@@ -1,6 +1,7 @@
 """Paired residual baseline with the FINCH U-Net and stripe sampler."""
 
 # stdlib
+import math
 from pathlib import Path
 
 # external
@@ -54,12 +55,26 @@ def residual_loss(prediction, observation, clean):
     return nn.functional.mse_loss(prediction, observation - clean)
 
 
-def optimization_step(model, optimizer, observation, clean):
+def check_weight(weight):
+    """Reject invalid penalties before starting an update."""
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError("Expected finite non-negative clean_loss_weight")
+
+
+def optimization_step(
+    model, optimizer, observation, clean, clean_loss_weight=0.0, *, log=None
+):
     """Run one FP32 paired update and retain gradients for inspection."""
+    check_weight(clean_loss_weight)
     model.train()
     optimizer.zero_grad(set_to_none=True)
     prediction = model(observation)
-    loss = residual_loss(prediction, observation, clean)
+    stripe = residual_loss(prediction, observation, clean)
+    loss = stripe
+    penalty = None
+    if clean_loss_weight:
+        penalty = nn.functional.mse_loss(model(clean), torch.zeros_like(clean))
+        loss = stripe + clean_loss_weight * penalty
     if not torch.isfinite(loss):
         raise FloatingPointError("Nonfinite residual loss")
     loss.backward()
@@ -68,6 +83,12 @@ def optimization_step(model, optimizer, observation, clean):
         model.parameters(), float("inf"), error_if_nonfinite=True
     )
     optimizer.step()
+    if log is not None:
+        log.update(
+            stripe_loss=stripe.item(),
+            clean_loss=None if penalty is None else penalty.item(),
+            total_loss=loss.item(),
+        )
     return loss.detach(), norm.detach()
 
 
@@ -96,15 +117,18 @@ class BalancedScenes(Dataset):
         return dict(source[patch], scene=name, patch_index=patch)
 
 
-def build_splits(paths, patches_per_scene, seed=SEED):
-    """Check explicit paths against the six registered scene shapes."""
-    names = {name for group in SPLITS.values() for name in group}
+def build_splits(
+    paths, patches_per_scene, seed=SEED, *, include_test=True, validation_seed=None
+):
+    """Check registered scene shapes and optionally omit all test access."""
+    groups = {k: v for k, v in SPLITS.items() if include_test or k != "test"}
+    names = {name for group in groups.values() for name in group}
     if set(paths) != names:
         raise ValueError(f"Expected exactly these scenes: {sorted(names)}")
     seen = set()
     previous = []
     result = {}
-    for split, group in SPLITS.items():
+    for split, group in groups.items():
         sources = {}
         for name in group:
             path = Path(paths[name]).resolve(strict=True)
@@ -121,7 +145,9 @@ def build_splits(paths, patches_per_scene, seed=SEED):
                 train=split == "train",
                 percentage_of_empty_cubes=0,
                 mix=False,
-                seed=seed,
+                seed=validation_seed
+                if split == "validation" and validation_seed is not None
+                else seed,
             )
         files = [source.files[0] for source in sources.values()]
         if previous:

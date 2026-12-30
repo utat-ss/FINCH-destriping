@@ -3,6 +3,7 @@
 # stdlib
 import argparse
 import csv
+import hashlib
 import json
 import random
 import shutil
@@ -20,6 +21,7 @@ from .supervised import (
     SPLITS,
     ResidualUNet,
     build_splits,
+    check_weight,
     optimization_step,
 )
 
@@ -108,26 +110,58 @@ def check_space(folder):
         raise OSError("Less than 3 GiB free")
 
 
-def run(paths, folder, steps=1000):
+def fingerprint(model):
+    """Digest every initialized parameter in state dictionary order."""
+    digest = hashlib.sha256()
+    for tensor in model.state_dict().values():
+        digest.update(tensor.detach().cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def verify_validation(samples, archive):
+    """Require exact D3.4 coordinates, stripe seeds and signed arrays."""
+    with (archive / "coordinates.csv").open(encoding="utf8") as stream:
+        expected = list(csv.DictReader(stream))
+    actual = [{k: str(v) for k, v in record(s).items()} for s in samples]
+    if actual != expected:
+        raise ValueError("Validation coordinates or seeds changed")
+    pairs = np.load(archive / "identity_0.npy")
+    for i, key in enumerate(("corrupted_input", "input")):
+        np.testing.assert_array_equal(
+            torch.cat([s[key] for s in samples]).numpy(), pairs[:, i]
+        )
+
+
+def checkpoint(model, step, config):
+    """Keep inference weights and provenance without duplicate Adam moments."""
+    return dict(step=step, model=model.state_dict(), config=config)
+
+
+def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=None):
     """Start fresh and refuse to overwrite an existing run."""
+    check_weight(clean_loss_weight)
     if not 1 <= steps <= 1000 or steps % 100:
         raise ValueError("Use multiples of 100 up to 1000")
     folder.mkdir(exist_ok=False)
     check_space(folder)
-    random.seed(SEED)
-    np.random.seed(SEED)
-    torch.manual_seed(SEED)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.cuda.reset_peak_memory_stats()
     start = perf_counter()
+    groups = {k: v for k, v in SPLITS.items() if k != "test"}
+    paths = {name: str(paths[name]) for group in groups.values() for name in group}
     config = dict(
-        seed=SEED,
+        seed=seed,
+        validation_seed=SEED,
+        clean_loss_weight=clean_loss_weight,
         steps=steps,
         paths=paths,
-        splits=SPLITS,
+        splits=groups,
         lr=LEARNING_RATE,
         batch=1,
         patch=[32] * 3,
@@ -141,18 +175,25 @@ def run(paths, folder, steps=1000):
         stripes="D2.2 defaults",
         normalization="signed clean scene minmax",
     )
-    splits = build_splits(paths, max(64, (steps + 2) // 3))
+    splits = build_splits(
+        paths, max(64, (steps + 2) // 3), seed, include_test=False, validation_seed=SEED
+    )
     train = splits["train"]
     train.set_epoch(1)
     samples = [splits["validation"][i] for i in range(64)]
+    if archive is not None:
+        verify_validation(samples, archive)
     save_rows(folder / "coordinates.csv", list(map(record, samples)))
     fixed = [
         (s["input"][None].cuda(), s["corrupted_input"][None].cuda(), s["normalization"])
         for s in samples
     ]
     config["limits"] = [fixed[0][2][key] for key in ("source_min", "source_max")]
+    torch.manual_seed(seed)
+    model = ResidualUNet()
+    config["initial_sha256"] = fingerprint(model)
+    model.cuda().float()
     (folder / "config.json").write_text(json.dumps(config, indent=2), encoding="utf8")
-    model = ResidualUNet().cuda().float()
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
     history, patches, summary = [], [], []
     best = float("inf")
@@ -161,11 +202,14 @@ def run(paths, folder, steps=1000):
         if step:
             tick = perf_counter()
             sample = train[step - 1]
+            components = {}
             loss, grad = optimization_step(
                 model,
                 optimizer,
                 sample["corrupted_input"][None].cuda(),
                 sample["input"][None].cuda(),
+                clean_loss_weight,
+                log=components,
             )
             torch.cuda.synchronize()
             duration = perf_counter() - tick
@@ -174,6 +218,7 @@ def run(paths, folder, steps=1000):
                 dict(
                     step=step,
                     **record(sample),
+                    **components,
                     loss=loss.item(),
                     grad=grad.item(),
                     seconds=duration,
@@ -196,16 +241,11 @@ def run(paths, folder, steps=1000):
         if not np.isfinite(score):
             raise FloatingPointError("Invalid validation loss")
         check_space(folder)
-        state = dict(
-            step=step,
-            model=model.state_dict(),
-            optimizer=optimizer.state_dict(),
-            config=config,
-        )
+        state = checkpoint(model, step, config)
         if score < best:
             best = score
             torch.save(state, folder / "best.pt")
-        if step in (100, steps):
+        if step in (600, steps):
             torch.save(state, folder / f"step{step}.pt")
         if history:
             save_rows(folder / "training.csv", history)
@@ -230,11 +270,17 @@ def main():
     parser.add_argument("paths", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--clean-loss-weight", type=float, default=0.0)
+    parser.add_argument("--archive", type=Path)
     args = parser.parse_args()
     run(
         json.loads(args.paths.read_text(encoding="utf8"))["paths"],
         args.output,
         args.steps,
+        seed=args.seed,
+        clean_loss_weight=args.clean_loss_weight,
+        archive=args.archive,
     )
 
 

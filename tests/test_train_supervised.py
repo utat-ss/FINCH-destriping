@@ -69,3 +69,51 @@ def test_step_limit_and_no_overwrite(experiment, tmp_path):
             experiment.run({}, tmp_path, steps)
     with pytest.raises(FileExistsError):
         experiment.run({}, tmp_path, 100)
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.5])
+def test_penalty_and_gradients(experiment, weight):
+    """Check loss, forward count, analytic gradient and SGD update."""
+    layer = torch.nn.Linear(1, 1, bias=False)
+    torch.nn.init.ones_(layer.weight)
+    calls = []
+    layer.register_forward_pre_hook(lambda _, args: calls.append(args[0]))
+    opt = torch.optim.SGD(layer.parameters(), lr=0.01)
+    y, x = torch.tensor([[3.0]]), torch.tensor([[2.0]])
+    log = {}
+    total, _ = experiment.optimization_step(layer, opt, y, x, weight, log=log)
+    # At w=1, stripe loss is (3w-1)^2, clean loss is (2w)^2.
+    assert total.item() == 4 + weight * 4
+    assert log == dict(
+        stripe_loss=4, clean_loss=4 if weight else None, total_loss=4 + weight * 4
+    )
+    assert calls == ([y, x] if weight else [y])
+    assert layer.weight.grad.item() == 12 + weight * 8
+    assert layer.weight.item() == pytest.approx(1 - 0.01 * (12 + weight * 8))
+
+
+@pytest.mark.parametrize("weight", [-1, float("inf"), -float("inf"), float("nan")])
+def test_invalid_weight(experiment, weight, tmp_path):
+    """Reject invalid weights before touching the output folder or CUDA."""
+    with pytest.raises(ValueError, match="clean_loss_weight"):
+        experiment.run({}, tmp_path, clean_loss_weight=weight)
+
+
+def test_checkpoint_replay(experiment, tmp_path):
+    """Check seeded initialization and safe metadata round trip."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = torch.nn.Linear(4, 3)
+        config = dict(
+            seed=42,
+            validation_seed=experiment.SEED,
+            clean_loss_weight=0.5,
+            initial_sha256=experiment.fingerprint(model),
+        )
+        path = tmp_path / "fixed.pt"
+        torch.save(experiment.checkpoint(model, 600, config), path)
+        saved = torch.load(path, weights_only=True)
+        assert saved["step"] == 600 and saved["config"] == config
+        torch.manual_seed(42)
+        assert experiment.fingerprint(torch.nn.Linear(4, 3)) == config["initial_sha256"]
+        assert experiment.fingerprint(torch.nn.Linear(4, 3)) != config["initial_sha256"]
