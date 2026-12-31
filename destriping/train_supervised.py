@@ -22,8 +22,55 @@ from .supervised import (
     ResidualUNet,
     build_splits,
     check_weight,
+    matched_pair,
     optimization_step,
 )
+
+N1_CONFIG = dict(
+    normalization="N1",
+    paired_target="observed patch minmax without target clipping",
+    clean_control="standalone patch minmax",
+)
+
+
+def matched_update(model, optimizer, sample, clean_loss_weight=0.5):
+    """Train on a single raw pair and log paired and N0 reference
+    diagnostics."""
+    observed, target, control, limits = matched_pair(
+        sample["raw_clean"][0], sample["raw_observed"][0]
+    )
+    info = sample["normalization"]
+    span = limits.high - limits.low
+    reference = info["source_max"] - info["source_min"]
+    stats = dict(
+        low=limits.low,
+        high=limits.high,
+        span=span,
+        scene_span=reference,
+        weight_ratio=(reference / span) ** 2,
+        target_below=int((target < -1).sum()),
+        target_above=int((target > 1).sum()),
+        target_min=target.min().item(),
+        target_max=target.max().item(),
+        residual_rms=(observed - target).double().square().mean().sqrt().item(),
+        n0_rms=(sample["corrupted_input"] - sample["input"])
+        .double()
+        .square()
+        .mean()
+        .sqrt()
+        .item(),
+    )
+    device = next(model.parameters()).device
+    loss, grad = optimization_step(
+        model,
+        optimizer,
+        observed[None, None].to(device),
+        target[None, None].to(device),
+        clean_loss_weight,
+        clean_control=control[None, None].to(device),
+        log=stats,
+    )
+    return dict(stats, loss=loss.item(), grad=grad.item())
 
 
 def column_bias(observed):

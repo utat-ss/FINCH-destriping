@@ -11,6 +11,7 @@ from torch import nn
 from torch.utils.data import Dataset
 
 from .data.data_cube import HyperSpectralDataCube, check_split_files
+from .data.observed import observed_scale
 from .data.scenes import CUPRITE_BANDS, OFFLINE, SATELLITE
 from .hsi_diffusion.model import get_model
 
@@ -61,8 +62,36 @@ def check_weight(weight):
         raise ValueError("Expected finite non-negative clean_loss_weight")
 
 
+def matched_pair(clean, observed):
+    """Scale a raw DHW pair by observed extrema and the control separately.
+
+    Keep targets outside the observed range. The stripe MSE weights source errors by
+    four divided by the squared observed span.
+
+    """
+    if (
+        clean.shape != observed.shape
+        or clean.dtype != observed.dtype
+        or clean.device != observed.device
+    ):
+        raise ValueError("Expected aligned raw measurements")
+    signed, limits = observed_scale(observed)
+    target = (clean - limits.low) / (limits.high - limits.low) * 2 - 1
+    control, _ = observed_scale(clean)
+    if not torch.isfinite(target).all():
+        raise ValueError("Nonfinite paired target")
+    return signed, target, control, limits
+
+
 def optimization_step(
-    model, optimizer, observation, clean, clean_loss_weight=0.0, *, log=None
+    model,
+    optimizer,
+    observation,
+    clean,
+    clean_loss_weight=0.0,
+    *,
+    log=None,
+    clean_control=None,
 ):
     """Run one FP32 paired update and retain gradients for inspection."""
     check_weight(clean_loss_weight)
@@ -73,7 +102,10 @@ def optimization_step(
     loss = stripe
     penalty = None
     if clean_loss_weight:
-        penalty = nn.functional.mse_loss(model(clean), torch.zeros_like(clean))
+        control = clean if clean_control is None else clean_control
+        if control.shape != clean.shape:
+            raise ValueError("Misaligned clean control")
+        penalty = nn.functional.mse_loss(model(control), torch.zeros_like(control))
         loss = stripe + clean_loss_weight * penalty
     if not torch.isfinite(loss):
         raise FloatingPointError("Nonfinite residual loss")
@@ -118,7 +150,13 @@ class BalancedScenes(Dataset):
 
 
 def build_splits(
-    paths, patches_per_scene, seed=SEED, *, include_test=True, validation_seed=None
+    paths,
+    patches_per_scene,
+    seed=SEED,
+    *,
+    include_test=True,
+    validation_seed=None,
+    include_raw=False,
 ):
     """Check registered scene shapes and optionally omit all test access."""
     groups = {k: v for k, v in SPLITS.items() if include_test or k != "test"}
@@ -144,6 +182,7 @@ def build_splits(
                 path,
                 train=split == "train",
                 percentage_of_empty_cubes=0,
+                include_raw=include_raw,
                 mix=False,
                 seed=validation_seed
                 if split == "validation" and validation_seed is not None

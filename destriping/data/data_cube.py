@@ -77,7 +77,9 @@ class HyperSpectralDataCube(Dataset):
         bounds=None,
         mix=False,
         allow_ksc=False,
+        include_raw=False,
     ):
+        self.include_raw = include_raw
         self.directory = directory
         self.train = train
         self.percentage_of_empty_cubes = percentage_of_empty_cubes
@@ -192,9 +194,12 @@ class HyperSpectralDataCube(Dataset):
         metadata.update(
             stripe_seed=stripe_seed, synthetic_empty=synthetic, origin_dhw=origin
         )
-        return {
+        sample = {
             "corrupted_input": corrupted,
             "input": clean,
             "scale": scale.uniform(*self.percent_of_scene),
             "normalization": metadata,
         }
+        if self.include_raw:
+            sample.update(raw_clean=patch.clone(), raw_observed=noisy.clone())
+        return sample
