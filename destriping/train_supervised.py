@@ -1,4 +1,4 @@
-"""Controlled single-GPU supervised training with fixed scene validation."""
+"""Controlled supervised training with fixed scene validation."""
 
 # stdlib
 import argparse
@@ -14,6 +14,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from .data.observed import observed_scale
 from .restoration_metrics import metrics
 from .supervised import (
     LEARNING_RATE,
@@ -151,6 +152,68 @@ def validate(predict, fixed, method, step, folder):
     return rows
 
 
+def matched_validation_inputs(samples, device, archive=None):
+    """Fit N1 independently to striped observations and standalone controls."""
+    keys = ("raw_observed", "raw_clean")
+    raw = torch.stack([torch.cat([s[k] for s in samples]) for k in keys])
+    signed = torch.empty_like(raw)
+    bounds = np.empty((*raw.shape[:2], 2), dtype=np.float64)
+    for j, i in np.ndindex(raw.shape[:2]):
+        signed[j, i], limits = observed_scale(raw[j, i])
+        bounds[j, i] = limits.low, limits.high - limits.low
+    if archive is not None:
+        # D3.7 stored 384 calibration pairs followed by 64 validation pairs.
+        for filename, values in (("raw.npy", raw), ("N1.npy", signed)):
+            expected = np.load(archive / filename, mmap_mode="r")[:, 384:]
+            np.testing.assert_array_equal(values.numpy(), expected)
+    return signed.to(device), bounds, raw[1].double().numpy()
+
+
+@torch.no_grad()
+def validate_matched(predict, fixed, step, folder):
+    """Decode each prediction using its own input span before pooling errors."""
+    inputs, bounds, target = fixed
+    predictions = torch.stack(
+        [
+            torch.cat([predict(patch[None, None]) for patch in batch])[:, 0]
+            for batch in inputs
+        ]
+    )
+    signed = predictions.cpu().numpy()
+    low, span = bounds.transpose(2, 0, 1)[..., None, None, None]
+    restored = low + (signed.astype(np.float64) + 1) * span / 2
+    error = (restored - target) ** 2
+    if not np.isfinite(error).all():
+        raise FloatingPointError("Nonfinite N1 validation error")
+    raw, clean = np.sqrt(error.mean(axis=(1, 2, 3, 4)))
+    np.save(folder / f"unet_{step}.npy", signed)
+    rows = [
+        dict(step=step, index=i, raw=y, clean=x)
+        for i, (y, x) in enumerate(np.sqrt(error.mean(axis=(2, 3, 4))).T)
+    ]
+    return rows, dict(step=step, raw=raw, clean=clean)
+
+
+def _update(model, optimizer, sample, weight, normalization):
+    if normalization == "N1":
+        stats = matched_update(model, optimizer, sample, weight)
+        x, y = sample["raw_clean"], sample["raw_observed"]
+        for key, tensor in (("x_hash", x), ("y_hash", y), ("stripe_hash", y - x)):
+            stats[key] = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
+        return stats
+    device = next(model.parameters()).device
+    components = {}
+    loss, grad = optimization_step(
+        model,
+        optimizer,
+        sample["corrupted_input"][None].to(device),
+        sample["input"][None].to(device),
+        weight,
+        log=components,
+    )
+    return dict(components, loss=loss.item(), grad=grad.item())
+
+
 def check_space(folder):
     """Reserve headroom for Adam state and prediction archives."""
     if shutil.disk_usage(folder).free < 3 * 1024**3:
@@ -184,9 +247,27 @@ def checkpoint(model, step, config):
     return dict(step=step, model=model.state_dict(), config=config)
 
 
-def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=None):
+def run(
+    paths,
+    folder,
+    steps=1000,
+    *,
+    clean_loss_weight=None,
+    seed=SEED,
+    archive=None,
+    normalization="N0",
+    device="cuda",
+):
     """Start fresh and refuse to overwrite an existing run."""
+    if normalization not in ("N0", "N1"):
+        raise ValueError("Expected normalization N0 or N1")
+    matched = normalization == "N1"
+    if clean_loss_weight is None:
+        clean_loss_weight = 0.5 if matched else 0.0
     check_weight(clean_loss_weight)
+    if device not in ("cuda", "cpu"):
+        raise ValueError("Expected device cuda or cpu")
+    cuda = device == "cuda"
     if not 1 <= steps <= 1000 or steps % 100:
         raise ValueError("Use multiples of 100 up to 1000")
     folder.mkdir(exist_ok=False)
@@ -198,7 +279,8 @@ def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
-    torch.cuda.reset_peak_memory_stats()
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
     start = perf_counter()
     groups = {k: v for k, v in SPLITS.items() if k != "test"}
     paths = {name: str(paths[name]) for group in groups.values() for name in group}
@@ -214,7 +296,7 @@ def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=
         patch=[32] * 3,
         optimizer="Adam",
         precision="float32",
-        device=torch.cuda.get_device_name(),
+        device=torch.cuda.get_device_name() if cuda else "cpu",
         torch=str(torch.__version__),
         validation_count=64,
         interval=100,
@@ -223,23 +305,41 @@ def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=
         normalization="signed clean scene minmax",
     )
     splits = build_splits(
-        paths, max(64, (steps + 2) // 3), seed, include_test=False, validation_seed=SEED
+        paths,
+        max(64, (steps + 2) // 3),
+        seed,
+        include_test=False,
+        validation_seed=SEED,
+        include_raw=matched,
     )
     train = splits["train"]
     train.set_epoch(1)
     samples = [splits["validation"][i] for i in range(64)]
-    if archive is not None:
-        verify_validation(samples, archive)
+    if matched:
+        fixed = matched_validation_inputs(samples, device, archive)
+        np.save(folder / "validation_bounds.npy", fixed[1])
+        config.update(
+            N1_CONFIG,
+            best_metric="unet pooled raw RMSE",
+            validation="observed patch minmax, separate clean controls",
+        )
+    else:
+        if archive is not None:
+            verify_validation(samples, archive)
+        fixed = [
+            (
+                s["input"][None].to(device),
+                s["corrupted_input"][None].to(device),
+                s["normalization"],
+            )
+            for s in samples
+        ]
+        config["limits"] = [fixed[0][2][key] for key in ("source_min", "source_max")]
     save_rows(folder / "coordinates.csv", list(map(record, samples)))
-    fixed = [
-        (s["input"][None].cuda(), s["corrupted_input"][None].cuda(), s["normalization"])
-        for s in samples
-    ]
-    config["limits"] = [fixed[0][2][key] for key in ("source_min", "source_max")]
     torch.manual_seed(seed)
     model = ResidualUNet()
     config["initial_sha256"] = fingerprint(model)
-    model.cuda().float()
+    model.to(device).float()
     (folder / "config.json").write_text(json.dumps(config, indent=2), encoding="utf8")
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
     history, patches, summary = [], [], []
@@ -249,16 +349,11 @@ def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=
         if step:
             tick = perf_counter()
             sample = train[step - 1]
-            components = {}
-            loss, grad = optimization_step(
-                model,
-                optimizer,
-                sample["corrupted_input"][None].cuda(),
-                sample["input"][None].cuda(),
-                clean_loss_weight,
-                log=components,
+            components = _update(
+                model, optimizer, sample, clean_loss_weight, normalization
             )
-            torch.cuda.synchronize()
+            if cuda:
+                torch.cuda.synchronize()
             duration = perf_counter() - tick
             train_time += duration
             history.append(
@@ -266,8 +361,6 @@ def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=
                     step=step,
                     **record(sample),
                     **components,
-                    loss=loss.item(),
-                    grad=grad.item(),
                     seconds=duration,
                 )
             )
@@ -276,15 +369,21 @@ def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=
             continue
         model.eval()
         tick = perf_counter()
-        methods = {"unet": model.reconstruct}
-        if not step:
-            methods = {"identity": lambda y: y, "column": column_bias, **methods}
-        for name, predict in methods.items():
-            rows = validate(predict, fixed, name, step, folder)
+        if matched:
+            rows, result = validate_matched(model.reconstruct, fixed, step, folder)
             patches.extend(rows)
-            summary.append(summarize(rows))
+            summary.append(result)
+            score = result["raw"]
+        else:
+            methods = {"unet": model.reconstruct}
+            if not step:
+                methods = {"identity": lambda y: y, "column": column_bias, **methods}
+            for name, predict in methods.items():
+                rows = validate(predict, fixed, name, step, folder)
+                patches.extend(rows)
+                summary.append(summarize(rows))
+            score = summary[-1]["rmse"]
         val_time += perf_counter() - tick
-        score = summary[-1]["rmse"]
         if not np.isfinite(score):
             raise FloatingPointError("Invalid validation loss")
         check_space(folder)
@@ -302,8 +401,8 @@ def run(paths, folder, steps=1000, *, clean_loss_weight=0.0, seed=SEED, archive=
             training_s=train_time,
             validation_s=val_time,
             total_s=perf_counter() - start,
-            allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
-            reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
+            allocated_mib=torch.cuda.max_memory_allocated() / 2**20 if cuda else 0,
+            reserved_mib=torch.cuda.max_memory_reserved() / 2**20 if cuda else 0,
         )
         (folder / "runtime.json").write_text(
             json.dumps(stats, indent=2), encoding="utf8"
@@ -318,9 +417,20 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=SEED)
-    parser.add_argument("--clean-loss-weight", type=float, default=0.0)
-    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--normalization", choices=("N0", "N1"), default="N0")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument(
+        "--clean-loss-weight", type=float, help="Defaults to 0 for N0 and 0.5 for N1."
+    )
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        help="Verify validation replay against D3.4 (N0) or D3.7 (N1).",
+    )
     args = parser.parse_args()
+    if args.normalization == "N1":
+        # Match the archived D3.8 CPU sampling and reduction settings.
+        torch.set_num_threads(2)
     run(
         json.loads(args.paths.read_text(encoding="utf8"))["paths"],
         args.output,
@@ -328,6 +438,8 @@ def main():
         seed=args.seed,
         clean_loss_weight=args.clean_loss_weight,
         archive=args.archive,
+        normalization=args.normalization,
+        device=args.device,
     )
 
 

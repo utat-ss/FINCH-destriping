@@ -1,13 +1,15 @@
 # Preparing FINCH datasets
 
-Run from the repository root with NumPy, SciPy and h5py available.
+Run from the repository root with NumPy, SciPy and h5py available in
+the active Python environment. The PowerShell examples use a sibling
+`FINCH-data` directory, matching `configs/supervised.json`.
 Use a dedicated output directory outside the checkout. **Rerunning
 `--satellite` or `--icvl` replaces generated files with the same names.**
 The offline D2.3 commands below require fresh destinations.
 
 ```powershell
-$python = 'C:\Users\jiahong\miniconda3\envs\finch_gpu\python.exe'
-$out = 'E:\UTAT\destriping\FINCH-data'
+$python = (Get-Command python -CommandType Application).Source
+$out = '../FINCH-data'
 & $python datasets/prepare_finch_datasets.py --satellite --out $out
 ```
 
@@ -64,7 +66,7 @@ inverse scaling. D1 does not perform signed normalization or add stripes.
 Supply local HDF5 MATLAB files in a separate input folder.
 
 ```powershell
-& $python datasets/prepare_finch_datasets.py --icvl 'E:\path\to\ICVL' --out $out
+& $python datasets/prepare_finch_datasets.py --icvl '../ICVL' --out $out
 ```
 
 The reader expects `bands` from 400 to 700 nm in 10 nm steps and `rad`

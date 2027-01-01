@@ -1,7 +1,10 @@
-"""Controlled run checks without invoking an optimizer."""
+"""Controlled run checks with synthetic inputs and lightweight CPU models."""
 
 # stdlib
+import csv
 import importlib
+import json
+import sys
 
 # external
 import numpy as np
@@ -117,3 +120,139 @@ def test_checkpoint_replay(experiment, tmp_path):
         torch.manual_seed(42)
         assert experiment.fingerprint(torch.nn.Linear(4, 3)) == config["initial_sha256"]
         assert experiment.fingerprint(torch.nn.Linear(4, 3)) != config["initial_sha256"]
+
+
+def test_matched_validation(experiment, tmp_path):
+    """Score raw targets across unequal spans with independent clean
+    controls."""
+    x = torch.tensor([[[[0.0, 4.0]]]])
+    y = torch.tensor([[[[2.0, 4.0]]]])
+    samples = [
+        dict(raw_clean=x, raw_observed=y),
+        dict(raw_clean=x * 10, raw_observed=y * 10),
+    ]
+    fixed = experiment.matched_validation_inputs(samples, "cpu")
+    inputs, bounds, _ = fixed
+    assert torch.equal(inputs[0], inputs[1])
+    np.testing.assert_array_equal(bounds, [[[2, 2], [20, 20]], [[0, 4], [0, 40]]])
+    _, identity = experiment.validate_matched(lambda t: t, fixed, 0, tmp_path)
+    assert identity["raw"] == pytest.approx(np.sqrt(101))
+    assert identity["clean"] == 0
+    rows, result = experiment.validate_matched(lambda t: t - 2, fixed, 1, tmp_path)
+    assert result["clean"] == pytest.approx(np.sqrt((16 + 1600) / 2))
+    assert rows[1]["raw"] == pytest.approx(np.sqrt(200))
+    assert np.load(tmp_path / "unet_1.npy").min() == -3
+    with pytest.raises(FloatingPointError):
+        experiment.validate_matched(lambda t: t * np.nan, fixed, 2, tmp_path)
+
+
+def test_matched_archive(experiment, tmp_path):
+    """Compare both validation arrays after the calibration prefix."""
+    x = torch.tensor([[[[0.0, 4.0]]]])
+    y = x + 1
+    samples = [dict(raw_clean=x, raw_observed=y)]
+    pairs = np.stack([y.numpy(), x.numpy()])
+    for filename, values in (("raw.npy", pairs), ("N1.npy", pairs * 0 + [-1, 1])):
+        np.save(tmp_path / filename, np.repeat(values, 385, axis=1))
+    experiment.matched_validation_inputs(samples, "cpu", tmp_path)
+    with pytest.raises(AssertionError):
+        experiment.matched_validation_inputs(
+            [dict(raw_clean=x, raw_observed=y + 1)], "cpu", tmp_path
+        )
+
+
+class _TinyResidual(torch.nn.Module):
+    """One learned scalar in place of the U-Net for CLI routing checks."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(()))
+
+    def forward(self, x):
+        """Predict a residual proportional to the signed input."""
+        return self.weight * x
+
+    def reconstruct(self, x):
+        """Return the predicted clean measurement."""
+        return x - self(x)
+
+
+def _csv(path):
+    with path.open(encoding="utf8") as stream:
+        return list(csv.DictReader(stream))
+
+
+@pytest.fixture(name="cpu_threads")
+def limited_threads():
+    """Limit small synthetic CPU operations and restore the previous setting."""
+    previous = torch.get_num_threads()
+    torch.set_num_threads(2)
+    yield
+    torch.set_num_threads(previous)
+
+
+@pytest.mark.usefixtures("cpu_threads")
+def test_cli_matched_replay(experiment, tmp_path, monkeypatch):
+    """Exercise both real CLI paths, loaders, update loops and checkpoint
+    selection."""
+    supervised = importlib.import_module("destriping.supervised")
+    paths = {}
+    shape = (33, 34, 35)
+    for split in ("train", "validation"):
+        for scene in experiment.SPLITS[split]:
+            path = tmp_path / f"{scene}.mat"
+            cube = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+            scipy.io.savemat(path, {"data": cube})
+            paths[scene] = str(path)
+            monkeypatch.setitem(supervised.SHAPES, scene, shape)
+    config = tmp_path / "paths.json"
+    config.write_text(json.dumps({"paths": paths}), encoding="utf8")
+    monkeypatch.setattr(experiment, "ResidualUNet", _TinyResidual)
+    monkeypatch.setattr(experiment, "check_space", lambda path: None)
+    histories = []
+    for mode, weight in [("N0", 0.0), ("N1", 0.5)]:
+        folder = tmp_path / mode
+        args = ["train", str(config), str(folder), "--steps", "100", "--device", "cpu"]
+        if mode == "N1":
+            args.extend(["--normalization", mode])
+        monkeypatch.setattr(sys, "argv", args)
+        experiment.main()
+        run_config = json.loads((folder / "config.json").read_text(encoding="utf8"))
+        best = torch.load(folder / "best.pt", map_location="cpu", weights_only=True)
+        final = torch.load(folder / "step100.pt", map_location="cpu", weights_only=True)
+        assert final["step"] == 100
+        assert best["config"] == final["config"]
+        assert json.loads(json.dumps(best["config"])) == run_config
+        assert run_config["clean_loss_weight"] == weight
+        history = _csv(folder / "training.csv")
+        assert len(history) == 100
+        histories.append(history)
+        scores = _csv(folder / "validation.csv")
+        if mode == "N1":
+            assert run_config["normalization"] == "N1"
+            assert "limits" not in run_config
+            assert history[0]["clean_loss"] and "target_below" in history[0]
+            assert len(history[0]["stripe_hash"]) == 64
+            assert float(history[0]["stripe_loss"]) == pytest.approx(
+                float(history[0]["residual_rms"]) ** 2
+            )
+            assert [r["step"] for r in scores] == ["0", "100"]
+            assert best["step"] == int(
+                min(scores, key=lambda r: float(r["raw"]))["step"]
+            )
+            assert np.load(folder / "unet_0.npy").shape == (2, 64, 32, 32, 32)
+        else:
+            assert run_config["normalization"] == "signed clean scene minmax"
+            assert history[0]["clean_loss"] == ""
+            assert [r["method"] for r in scores] == [
+                "identity",
+                "column",
+                "unet",
+                "unet",
+            ]
+    assert _csv(tmp_path / "N0/coordinates.csv") == _csv(
+        tmp_path / "N1/coordinates.csv"
+    )
+    for a, b in zip(*histories):
+        for key in ("scene", "index", "d", "h", "w", "stripe_seed"):
+            assert a[key] == b[key]
