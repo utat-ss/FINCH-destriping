@@ -1,33 +1,36 @@
-# cd destriping/augmentation_pipeline ; python pipeline.py --hypercube_path "../../datasets/PaviaU.mat" --striping_configs "striping_configs.json"
+"""Export examples from the legacy band-first augmentation dataset."""
+
 # stdlib
-import ast
+import argparse
 import copy
 import json
-import os
-import shutil
 import sys
+from pathlib import Path
 
 # external
 import numpy as np
-import pandas as pd
 
-sys.path.append("..")
-# stdlib
-import argparse
-import random
-
-# external
-from apply_stripes import add_stripes
-from augmentation_pipeline.cutmix_mixup import (
-    cutmix_augmentation,
-    generate_augmented_images,
-    mixup_augmentation,
-    visualize_augmentations,
-)
-from data.loader import AugmentedDataset, HyperSpectralCube
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+try:
+    # project
+    from destriping.augmentation_pipeline.apply_stripes import add_stripes
+    from destriping.data.loader import AugmentedDataset, HyperSpectralCube
+finally:
+    if __name__ == "__main__":
+        sys.path.pop(0)
 
 
 def main(args):
+    """Convert stacked bands to HWD for the legacy NumPy interface."""
+    output_directory = Path(args.output_directory)
+    try:
+        output_directory.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"Choose a fresh output directory, destination exists: {output_directory}"
+        ) from exc
+
     hyper_dataset = HyperSpectralCube(args.hypercube_path, args.hyperspectral_label)
     aug = AugmentedDataset(
         hyper_dataset,
@@ -38,30 +41,17 @@ def main(args):
     )
     aug_striped = copy.deepcopy(aug)
 
-    # look for striping configs if it doesnt exist use default
-    try:
-        with open(args.striping_configs) as f:
+    striping_configs = None
+    if args.striping_configs:
+        with open(args.striping_configs, encoding="utf-8") as f:
             striping_configs = json.load(f)
-    except FileNotFoundError:
-        striping_configs = None
-        print("Striping configs not found. Setting default configs")
 
-    aug_striped.images = add_stripes(np.float32(aug.cube), striping_configs)
+    scene = np.moveaxis(np.float32(aug.cube), 0, -1)
+    aug_striped.images = np.moveaxis(add_stripes(scene, striping_configs), -1, 0)
 
-    output_directory = args.output_directory
-    # create a different thing
-
-    # remove existing output directory and create a new one
-    if os.path.exists(output_directory):
-        shutil.rmtree(output_directory)
-    os.makedirs(output_directory)
-
-    # for i in range(aug.__len__()):
     for i in range(2):
-        output_path = f"{output_directory}/{i + 1}.png"
-        aug.plot(i, save_to=output_path)
-        output_path = f"{output_directory}/{i + 1}s.png"
-        aug_striped.plot(i, save_to=output_path)
+        aug.plot(i, save_to=output_directory / f"{i + 1}.png")
+        aug_striped.plot(i, save_to=output_directory / f"{i + 1}s.png")
     print(f"Saved augmented dataset to {output_directory}")
 
 
@@ -100,14 +90,13 @@ if __name__ == "__main__":
         "--output_directory",
         type=str,
         default="output_images",
-        help="Directory to save augmented images.",
+        help="New directory to create for augmented images. Existing paths are refused.",
     )
     parser.add_argument(
         "--striping_configs",
         type=str,
-        default={},
+        default=None,
         help="Configuration list of apply stripes from a json/text file",
     )
 
-    args = parser.parse_args()
-    main(args)
+    main(parser.parse_args())

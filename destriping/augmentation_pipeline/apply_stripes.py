@@ -1,199 +1,127 @@
-"""apply_stripes.py.
-
-Contains functions to add stripes to any data set that have absolutely
-no stripes
-
-Author(s): Amreen Imrit, John Ma, Hector Chen
-
-Usage: striped_datacube = add_stripes(datacube, configs)
-
-Configs:
-snp_noise: bool, true to add salt and pepper noise to hypercube
-gaussian_noise: bool, true to add gaussian 'static' noise to hypercube
-clusters: bool, true to add stripe clustering
-fragmented: bool, true to have stripes fragmented along length
-by_layers: bool, true to fragment each spectrum seperately
-stripe_frequency: float, frequency of striping
-stripe_intensity: float, intensity of striping
-salt: float, the probability of salt noise (white pixels) in the image
-pepper: float, the probability of pepper noise (black pixels) in the image
-max_clusters: int, maximum amount of clusters
-bit: int, the bit that the image is in defaulted at 16
-
-"""
+"""Add vertical stripes to NumPy HWD scenes or Torch 1DHW samples."""
 
 # stdlib
-import copy
+import math
 
 # external
 import numpy as np
+import torch
 
 
-def add_stripes(datacube, configs=None):
+def _mask(shape, config, generator, device):
+    """Select distinct columns, optionally with contiguous vertical
+    fragments."""
+    depth, height, width = shape
+    layers = depth if config.get("by_layers", True) else 1
+    frequency = float(config.get("stripe_frequency", 0.5))
+    if not 0 <= frequency <= 1:
+        raise ValueError("stripe_frequency must be in [0, 1]")
+    count = round(width * frequency)
+    scores = torch.rand(layers, width, device=device, generator=generator)
+    if config.get("clusters", True) and count:
+        clusters = min(int(config.get("max_clusters", 10)), count)
+        if clusters < 1:
+            raise ValueError("max_clusters must be positive")
+        centers = scores.topk(clusters).indices
+        columns = torch.arange(width, device=device)
+        distance = (columns - centers[..., None]).abs().amin(dim=1)
+        scores = scores - distance
+    selected = scores.topk(count).indices
+    mask = torch.zeros_like(scores, dtype=torch.bool)
+    mask.scatter_(1, selected, True)
+    if not config.get("fragmented", True):
+        return mask[:, None, :]
+
+    # One contiguous segment per selected column, at least one row.
+    draws = torch.rand(2, layers, 1, width, generator=generator, device=device)
+    length = (draws[0] * height).long() + 1
+    start = (draws[1] * (height - length + 1)).long()
+    row = torch.arange(height, device=device)[None, :, None]
+    return mask[:, None, :] & (row >= start) & (row < start + length)
+
+
+def _striped(cube, config, generator):
+    """Use a positive half-normal offset per column scaled by band range."""
+    if not cube.is_floating_point() or not torch.isfinite(cube).all():
+        raise ValueError("Expected finite floating-point samples")
+    alpha = float(config.get("stripe_intensity", -1))
+    if alpha == -1:
+        alpha = torch.empty((), device=cube.device).uniform_(
+            0.01, 0.30, generator=generator
+        )
+    elif not math.isfinite(alpha) or alpha < 0:
+        raise ValueError("Use a nonnegative intensity or -1 for random intensity")
+    mask = _mask(cube.shape, config, generator, cube.device)
+    span = cube.amax((1, 2), keepdim=True) - cube.amin((1, 2), keepdim=True)
+    offsets = torch.randn(
+        cube.shape[0],
+        1,
+        cube.shape[2],
+        dtype=cube.dtype,
+        device=cube.device,
+        generator=generator,
+    ).abs()
+    result = cube + mask * (offsets * alpha * span)
+    if not torch.isfinite(result).all():
+        raise ValueError("Stripe augmentation overflowed")
+    return result
+
+
+def add_stripes(datacube, configs=None, *, layout=None, seed=None, generator=None):
+    """Return a new striped sample in the caller's layout.
+
+    NumPy defaults to HWD. Torch defaults to 1DHW. Specify DHW for a spectral-first
+    array without a channel. Seeds control stripes only.
+
     """
-    main function to call
-    returns striped datacube based on configs.
-    """
-
-    striped_data = copy.deepcopy(datacube)
-    # sets default values if some configs values do not exist
-    configs = _check_configs(configs)
-
-    # depending on the stripe types
-    striped_data = _gaussian_stripe(striped_data, configs)
-
-    # add noise to the frame
-    if configs["gaussian_noise"]:
-        striped_data = _add_gaussian_noise(striped_data, configs["bit"])
-    if configs["snp_noise"]:
-        striped_data = _add_snp_noise(striped_data, configs["salt"], configs["pepper"])
-
-    return striped_data
-
-
-def _check_configs(configs):
-    """
-    sets configs to default values if not yet initialized
-    """
-    # Define default values
-    default_values = {
-        "snp_noise": False,
-        "gaussian_noise": False,
-        "clusters": True,
-        "fragmented": True,
-        "by_layers": True,
-        "stripe_frequency": 0.5,
-        "stripe_intensity": -1,
-        "salt": -1,
-        "pepper": -1,
-        "max_clusters": 10,
-        "bit": 16,
-    }
-    if configs is None:
-        return default_values
-    for key, default_value in default_values.items():
-        configs[key] = configs.get(key, default_value)
-    return configs
-
-
-def _gaussian_stripe(data, configs):
-    """
-    adds solid striped noise of gaussian-varied magnitude to hypercube.
-
-    Reference: https://www.mdpi.com/2072-4292/6/11/11082, Section 2.1
-        Noise is additive
-        Magnitude: Sensor independent White Gaussian Noise
-        0 Mean, 1 Standard Deviation. Rescaled later
-        stripe intensity ranges from 0.1%-5% of individual spectrum's range
-    """
-    # Setting stripe intensity
-    stripe_intensity = configs["stripe_intensity"]  # [0, 1)
-    if stripe_intensity < 0:
-        stripe_intensity = np.random.uniform(0.01, 0.3, 1)
+    config = dict(configs or {})
+    numpy_input = isinstance(datacube, np.ndarray)
+    if numpy_input:
+        if datacube.dtype.kind not in "iuf":
+            raise ValueError("Expected real samples")
+        dtype = datacube.dtype if datacube.dtype.kind == "f" else np.float32
+        cube = torch.from_numpy(datacube.astype(dtype, copy=True))
+    elif isinstance(datacube, torch.Tensor):
+        cube = datacube
     else:
-        # making sure each stripe has some variation to it in terms of intensity
-        stripe_intensity = max(0, stripe_intensity - 0.05)
-        stripe_intensity = np.random.uniform(
-            stripe_intensity, stripe_intensity + 0.1, 1
-        )
+        raise TypeError("Expected a NumPy array or Torch tensor")
+    layout = layout or ("HWD" if numpy_input else "1DHW")
+    if layout == "1DHW" and cube.ndim == 4 and cube.shape[0] == 1:
+        cube = cube[0]
+    elif layout == "HWD" and cube.ndim == 3:
+        cube = cube.permute(2, 0, 1)
+    elif layout != "DHW" or cube.ndim != 3:
+        raise ValueError(f"Invalid {layout} shape {tuple(cube.shape)}")
+    if min(cube.shape) == 0:
+        raise ValueError("Empty axes are unsupported")
+    if seed is not None:
+        if generator is not None:
+            raise ValueError("Specify seed or generator, not both")
+        generator = torch.Generator(device=cube.device).manual_seed(int(seed))
+    result = _striped(cube, config, generator)
+    if layout == "1DHW":
+        result = result.unsqueeze(0)
+    elif layout == "HWD":
+        result = result.permute(1, 2, 0)
 
-    # Selecting columns to be striped
-    dims = data.shape
-    col_lines = _select_lines(dims, configs)
-
-    for i in range(data.shape[2]):
-
-        if configs["by_layers"]:
-            # Individual spectra are striped seperately
-            col_lines = _select_lines(dims, configs)
-
-        # Getting mean and standard deviation
-        max_value = np.max(data[:, :, i])
-        min_value = np.min(data[:, :, i])
-        range_value = max_value - min_value
-        mean = 0
-        std_dev = stripe_intensity * range_value
-
-        # Creating a stripe intensity array corresponding to each stripe
-        noise = np.round(abs(np.random.normal(mean, std_dev, len(col_lines)))).astype(
-            "<u2"
-        )
-
-        # adding noise to data
-        if configs["fragmented"]:
-            # fragments each column
-            data = _choose_slices(data, i, col_lines, noise)
-        else:
-            data[:, col_lines, i] += noise
-    return data
+    if config.get("gaussian_noise") or config.get("snp_noise"):
+        if not numpy_input or layout != "HWD":
+            raise ValueError("Legacy mixed noise requires raw NumPy HWD input")
+        return _legacy_noise(result.numpy(), config)
+    return result.numpy() if numpy_input else result
 
 
-def _generate_numbers(target_sum, array_size):
-    # Generate random numbers between 0 and max_value
-    random_numbers = []
-    curr = target_sum
-    max_value = target_sum
-    while len(random_numbers) < array_size:
-        temp = np.random.uniform(0, max_value, 1)[0]
-
-        if curr >= temp:
-            random_numbers.append(temp)
-            curr = curr - temp
-        else:
-            random_numbers.append(curr)
-            curr = 0
-            break
-
-    return np.round(np.array(random_numbers)).astype("<u2")
-
-
-def _choose_slices(data, i, col_lines, noise):
-
-    # Number of slices along the specified axis
-    for j, col in enumerate(col_lines):
-
-        # create a random number of fragments on the column
-        num_fragments = np.random.randint(0, data.shape[1] - 1, 1)
-
-        fragment_sizes = _generate_numbers(data.shape[1] - 1, num_fragments)
-
-        fragment_starts = np.cumsum(fragment_sizes)
-
-        fragment_starts = np.append(0, fragment_starts).astype("<u2")
-
-        # random number of fragments
-        num_frag_noise = np.random.randint(0, fragment_starts.shape[0])
-
-        # get random indices
-        frags = np.array(
-            np.random.choice(fragment_starts.shape[0], num_frag_noise, replace=False)
-        )
-
-        # for each fragment add noise to it
-
-        for frag in frags:
-            start = fragment_starts[frag]
-
-            # odd that this is an array but ok
-
-            # if at capped size, then add nothing
-            if frag < fragment_sizes.shape[0]:
-                end = start + fragment_sizes[frag]
-            else:
-                end = start + 1
-            data[start:end, col, i] += noise[j]
-
-            # temp = data[start:end, col, i] # for debugging purpoess
-            # temp = temp + noise[j]
-            # data[start:end, col, i] = temp # for debugging purposes
-
-    return data
+def _legacy_noise(cube, config):
+    """Keep the original opt-in NumPy mixed preset separate from D2.2."""
+    if config.get("gaussian_noise"):
+        cube = _add_gaussian_noise(cube, config.get("bit", 16))
+    if config.get("snp_noise"):
+        cube = _add_snp_noise(cube, config.get("salt", -1), config.get("pepper", -1))
+    return cube
 
 
 def _add_snp_noise(cube, salt_prob, pepper_prob):
-    """
-    adds salt and pepper noise to hypercube
-    """
+    """Adds salt and pepper noise to hypercube."""
     if salt_prob < 0:
         salt_prob = np.random.uniform(0, 0.1, 1)
     if pepper_prob < 0:
@@ -211,9 +139,7 @@ def _add_snp_noise(cube, salt_prob, pepper_prob):
 
 
 def _add_gaussian_noise(cube, bit, mean_percent=0.05, std_percent=0.1):
-    """
-    adds gaussian 'static' noise to hypercube
-    """
+    """Adds gaussian 'static' noise to hypercube."""
     # scales noise by maximum values in each spectrum
     maximums = np.amax(cube, axis=(0, 1))
     gauss = np.random.normal(mean_percent, std_percent, cube.shape)
@@ -221,72 +147,3 @@ def _add_gaussian_noise(cube, bit, mean_percent=0.05, std_percent=0.1):
         gauss[:, :, i] *= maximums[i]
     noisy_image = cube + gauss
     return np.clip(noisy_image, 0, 2**bit)
-
-
-def _select_lines(dims, configs):
-    """
-    helper function that returns a int list of lines to be striped in gaussian striping.
-    responsible for clustering stripes
-    """
-
-    cols_striped = set()
-    max_clusters = configs["max_clusters"]
-    clusters = configs["clusters"]
-    stripe_frequency = configs["stripe_frequency"]
-
-    # if there are clusters we would want to find areas to cluster these values
-    # number of clusters are usual uniform, in addition to the number of stripes
-    if clusters:
-        # number of clusters
-        num_clusters = np.round(np.random.uniform(0, max_clusters, 1)).astype(np.int32)
-        # all locations to generate clusters
-        cluster_cols = np.round(np.random.uniform(0, dims[1] - 1, num_clusters)).astype(
-            np.int32
-        )
-
-        # for each cluster center
-        for col in cluster_cols:
-            # add number of stripes per cluster
-            # stripe frequency greater than is an illegal input and will default to random generation
-            if (stripe_frequency > 1) or (stripe_frequency < 0):
-                num_stripes = np.round(np.random.uniform(0, dims[1], size=1)).astype(
-                    np.int32
-                )
-            else:
-                num_stripes = round(stripe_frequency * (dims[1] - 1))
-
-            # for each "cluster center" generate a cluster ie, positions of each striped column
-            # may need to change how this works  bc of how intensity works (if intensity high, becomes closer together
-            num_stripes = max(0, min(num_stripes, dims[1] - 1))
-
-            num_stripes = num_stripes // max_clusters
-
-            start = max(0, col - num_stripes // 2)
-            end = min(col + num_stripes // 2, dims[1] - 1)
-
-            cluster = np.round(np.random.uniform(start, end, num_stripes)).astype(
-                np.int32
-            )
-            cluster = np.clip(cluster, 0, dims[1] - 1)
-            cols_striped.update(cluster)
-        # adding remaining non-cluster stripes
-        num_lines = int((dims[1]) * stripe_frequency)
-        cols_striped.update(
-            np.round(
-                np.random.uniform(0, dims[1] - 1, num_lines - len(cols_striped))
-            ).astype(np.int32)
-        )
-        # make sure each line is non-repeating in the list of lines
-        cols_striped = np.array(list(cols_striped)).astype(np.int32)
-        # stripe frequency here
-    elif 1 < stripe_frequency or stripe_frequency < 0:
-        num_lines = np.round(np.random.uniform(0, (dims[1] - 1) // 2, 1)).astype(
-            np.int32
-        )
-    else:
-        num_lines = int((dims[1]) * stripe_frequency)
-        cols_striped = np.round(
-            np.random.uniform(0, dims[1] - 1, num_lines - 1)
-        ).astype(np.int32)
-    # print(cols_striped)
-    return cols_striped
